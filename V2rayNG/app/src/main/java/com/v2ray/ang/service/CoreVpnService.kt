@@ -21,6 +21,7 @@ import com.v2ray.ang.BuildConfig
 import com.v2ray.ang.contracts.ServiceControl
 import com.v2ray.ang.contracts.Tun2SocksControl
 import com.v2ray.ang.core.CoreServiceManager
+import com.v2ray.ang.core.shouldStopVpnWhenCoreStaysDead
 import com.v2ray.ang.handler.AngConfigManager
 import com.v2ray.ang.handler.MmkvManager
 import com.v2ray.ang.handler.NotificationManager
@@ -137,12 +138,22 @@ class CoreVpnService : VpnService(), ServiceControl {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         LogUtil.i(AppConfig.TAG, "StartCore-VPN: Service command received")
+        // A second start must not rebuild the TUN. setupVpnService() closes the
+        // live interface, and a failed core start then used to stop the VPN.
+        if (isRunning && ::mInterface.isInitialized) {
+            NotificationManager.showNotification(null)
+            if (!CoreServiceManager.isRunning()) {
+                val started = CoreServiceManager.startCoreLoop(mInterface, keepTunnel = true)
+                if (started && SettingsManager.isUsingHevTun()) runTun2socks()
+            }
+            startWatchdog()
+            return START_STICKY
+        }
         NotificationManager.showNotification(null)
         setupVpnService()
         startService()
         startWatchdog()
         return START_STICKY
-        //return super.onStartCommand(intent, flags, startId)
     }
 
     override fun getService(): Service {
@@ -181,7 +192,7 @@ class CoreVpnService : VpnService(), ServiceControl {
         watchdogScope.launch {
             CoreServiceManager.stopCoreLoop(notifyUi = false)?.join()
             if (::mInterface.isInitialized) {
-                if (!CoreServiceManager.startCoreLoop(mInterface)) {
+                if (!CoreServiceManager.startCoreLoop(mInterface, keepTunnel = true)) {
                     LogUtil.e(AppConfig.TAG, "StartCore-VPN: In-place restart failed to start core")
                 }
             }
@@ -493,24 +504,26 @@ class CoreVpnService : VpnService(), ServiceControl {
     }
 
     /**
-     * VPN interface is up but xray is gone, so the button would stay green.
-     * Restart the same server. If that fails, stop the service and the button goes off.
+     * VPN interface is up but xray is gone, so traffic would blackhole.
+     * Restart the same server and leave the key on. The watchdog retries.
      */
-    private suspend fun recoverDeadCore() {
-        tunnelFailCount++
-        LogUtil.w(AppConfig.TAG, "Tunnel: core dead behind VPN ($tunnelFailCount)")
-        if (tunnelFailCount < 2 || !::mInterface.isInitialized) {
-            if (tunnelFailCount >= 2) stopAllService(true)
+    private fun recoverDeadCore() {
+        if (!::mInterface.isInitialized) {
+            LogUtil.e(AppConfig.TAG, "Tunnel: core dead and VPN interface is gone")
             return
         }
-        val started = CoreServiceManager.startCoreLoop(mInterface)
+        LogUtil.w(AppConfig.TAG, "Tunnel: core dead, restarting without dropping VPN")
+        val started = CoreServiceManager.startCoreLoop(mInterface, keepTunnel = true)
         if (started) {
             if (SettingsManager.isUsingHevTun()) runTun2socks()
             tunnelFailCount = 0
             return
         }
-        LogUtil.e(AppConfig.TAG, "Tunnel: restart failed, stopping VPN")
-        stopAllService(true)
+        if (shouldStopVpnWhenCoreStaysDead()) {
+            stopAllService(true)
+            return
+        }
+        LogUtil.e(AppConfig.TAG, "Tunnel: restart failed, VPN stays up and will retry")
     }
 
     /** Swap outbound in place. TUN, notification and watchdog stay up. */
@@ -538,7 +551,7 @@ class CoreVpnService : VpnService(), ServiceControl {
         MmkvManager.setSelectServer(nextGuid)
         CoreServiceManager.stopCoreLoop(notifyUi = false)?.join()
         if (::mInterface.isInitialized) {
-            if (!CoreServiceManager.startCoreLoop(mInterface)) {
+            if (!CoreServiceManager.startCoreLoop(mInterface, keepTunnel = true)) {
                 LogUtil.e(AppConfig.TAG, "Auto-switch: failed to start next server, keeping TUN")
             }
         }

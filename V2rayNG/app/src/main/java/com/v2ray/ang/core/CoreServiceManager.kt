@@ -36,9 +36,7 @@ import com.v2ray.ang.util.Utils
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.ProcessFinder
@@ -53,6 +51,8 @@ object CoreServiceManager {
     private var processFinder: XrayProcessFinder? = null
     private var browserDialer: IDialerService? = null
     @Volatile private var isUserInitiatedStop = false
+    /** Set around an in-place StopLoop so its shutdown callback cannot drop the VPN. */
+    @Volatile private var inPlaceCoreSwap = false
 
     var serviceControl: SoftReference<ServiceControl>? = null
         set(value) {
@@ -264,7 +264,7 @@ object CoreServiceManager {
      * `registerReceiver(Context, BroadcastReceiver, IntentFilter, int)`.
      * Starts the V2Ray core service.
      */
-    fun startCoreLoop(vpnInterface: ParcelFileDescriptor?): Boolean {
+    fun startCoreLoop(vpnInterface: ParcelFileDescriptor?, keepTunnel: Boolean = false): Boolean {
         if (coreController.isRunning) {
             LogUtil.w(AppConfig.TAG, "StartCore-Manager: Core already running")
             return true
@@ -282,8 +282,10 @@ object CoreServiceManager {
         } catch (e: Exception) {
             val message = e.message?.takeUnless { it.isBlank() } ?: e.javaClass.simpleName
             LogUtil.e(AppConfig.TAG, "StartCore-Manager: $message", e)
-            MessageUtil.sendMsg2UI(service, AppConfig.MSG_STATE_START_FAILURE, message)
-            NotificationManager.cancelNotification()
+            if (!keepTunnel) {
+                MessageUtil.sendMsg2UI(service, AppConfig.MSG_STATE_START_FAILURE, message)
+                NotificationManager.cancelNotification()
+            }
             return false
         }
     }
@@ -368,13 +370,20 @@ object CoreServiceManager {
      */
     fun stopCoreLoop(notifyUi: Boolean = true): Job? {
         val service = getService() ?: return null
+        val coreRunning = coreController.isRunning
+        val markInPlace = coreRunning && !notifyUi
+        if (markInPlace) {
+            inPlaceCoreSwap = true
+        }
 
-        val stopJob = if (coreController.isRunning) {
+        val stopJob = if (coreRunning) {
             CoroutineScope(Dispatchers.IO).launch {
                 try {
                     coreController.stopLoop()
                 } catch (e: Exception) {
                     LogUtil.e(AppConfig.TAG, "StartCore-Manager: Failed to stop V2Ray loop", e)
+                } finally {
+                    if (markInPlace) inPlaceCoreSwap = false
                 }
             }
         } else null
@@ -506,26 +515,25 @@ object CoreServiceManager {
          * @return 0 for success, any other value for failure.
          */
         override fun shutdown(): Long {
-            val serviceControl = serviceControl?.get() ?: return -1
-            return try {
-                val wasUserStop = isUserInitiatedStop
-                isUserInitiatedStop = false
-                if (!wasUserStop) {
-                    // Unexpected shutdown (e.g., WS timeout in Doze mode) — auto-reconnect once
-                    // Use applicationContext: service context is invalid after stopService()
-                    val appCtx = serviceControl.getService().applicationContext
-                    LogUtil.i(AppConfig.TAG, "StartCore-Manager: Unexpected shutdown, scheduling reconnect in 5s")
-                    CoroutineScope(Dispatchers.IO).launch {
-                        delay(5000L)
-                        withContext(Dispatchers.Main) { startVService(appCtx) }
-                    }
+            val inPlace = inPlaceCoreSwap
+            val userStop = isUserInitiatedStop
+            isUserInitiatedStop = false
+            if (shouldStopVpnFromCoreCallback(inPlace, userStop)) {
+                val serviceControl = serviceControl?.get() ?: return -1
+                return try {
+                    serviceControl.stopService()
+                    0
+                } catch (e: Exception) {
+                    LogUtil.e(AppConfig.TAG, "StartCore-Manager: Failed to stop service", e)
+                    -1
                 }
-                serviceControl.stopService()
-                0
-            } catch (e: Exception) {
-                LogUtil.e(AppConfig.TAG, "StartCore-Manager: Failed to stop service", e)
-                -1
             }
+            if (inPlace) {
+                LogUtil.i(AppConfig.TAG, "StartCore-Manager: In-place core stop, VPN stays up")
+            } else if (!userStop) {
+                LogUtil.w(AppConfig.TAG, "StartCore-Manager: Core stopped, VPN service left up")
+            }
+            return 0
         }
 
         /**

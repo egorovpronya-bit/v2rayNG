@@ -70,7 +70,7 @@ class CoreProxyOnlyService : Service(), ServiceControl {
      */
     override fun restartService() {
         CoreServiceManager.stopCoreLoop(notifyUi = false)
-        CoreServiceManager.startCoreLoop(null)
+        CoreServiceManager.startCoreLoop(null, keepTunnel = true)
     }
 
     override fun ensureWatchdog() {
